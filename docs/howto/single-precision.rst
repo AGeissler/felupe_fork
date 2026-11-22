@@ -14,7 +14,9 @@ shape-function gradients and the differential volumes of a region and a
 :class:`~felupe.Field` takes the data type of its values. A ``float32`` field on a
 ``float64`` region is assembled in ``float64``, because the values of an item are of the
 common data type of the field values and of the differential volumes ``dV``, which are
-evaluated by the region.
+evaluated by the region. A casted region keeps its data type: if the arrays of the region
+are re-evaluated by :meth:`~felupe.Region.reload`, e.g. by :meth:`~felupe.Region.copy` or
+by :func:`~felupe.field.merge` for a model with several bodies, they are casted again.
 
 ..  code-block:: python
 
@@ -46,8 +48,10 @@ function and of the Jacobian:
     The default relative tolerance of :func:`~felupe.newtonraphson` (``tol=None``) is the
     square root of the machine epsilon of the lowest precision of the unknowns and of the
     linear equation system, i.e. about ``3.5e-4`` for a single-precision model instead of
-    about ``1.5e-8`` for double precision. The absolute tolerance (``atol=None``) bounds
-    the round-off errors of the objective function.
+    about ``1.5e-8`` for double precision. The absolute tolerance (``atol=None``) is an
+    estimate of the round-off errors of the objective function, a few times larger than
+    the round-off errors, i.e. a single-precision model iterates until its attainable
+    precision is reached.
 
 Some results are evaluated in double precision on purpose:
 
