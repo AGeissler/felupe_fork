@@ -390,7 +390,9 @@ def test_contact_statevars():
 def test_contact_multipliers():
     "The stiffness-based multipliers are evaluated at the points in contact."
 
-    field, solid, contact = contact_model(dim=3, friction=0.1, items=True)
+    field, solid, contact = contact_model(
+        dim=3, friction=0.1, items=True, multiplier_update="increment"
+    )
     dim = 3
 
     K = solid.assemble.matrix(field)
@@ -436,8 +438,146 @@ def test_contact_multipliers():
     contact.assemble.vector(field)
     assert contact.multipliers is multipliers
 
+    # the multipliers are re-evaluated on demand
+    contact.multipliers = None
+    contact.assemble.vector(field)
+    assert contact.multipliers is not multipliers
+
+    # the multipliers are evaluated only once by default
+    assert contact_model(dim=3, friction=0.1)[2].multiplier_update == "once"
+
     with pytest.raises(ValueError):
         contact_model(dim=3, friction=0.1, multiplier_update="never")
+
+
+def test_contact_multipliers_merged_field():
+    """The items are assembled with their own fields, if they have no stiffness matrix,
+    e.g. a solid body in a merged field with a vertex as center-point."""
+
+    mesh = fem.Cube(n=4)
+    field_body = fem.FieldContainer([fem.Field(fem.RegionHexahedron(mesh), dim=3)])
+
+    # the center-point of the plane, as a vertex of its own field
+    vertex = fem.Mesh(np.array([[0.5, 0.5, 1.0]]), np.array([[0]]), "vertex")
+    field_point = fem.FieldContainer([fem.Field(fem.RegionVertex(vertex), dim=3)])
+    field = fem.field.merge([field_body, field_point])
+
+    solid = fem.SolidBody(fem.NeoHooke(mu=1.0, bulk=5.0), field_body)
+    points = field.region.mesh.points
+    center = field_point[0].region.mesh.cells[0, 0]
+    top = np.flatnonzero(np.isclose(points[:, 2], 1.0))
+    top = top[top != center]
+
+    contact = fem.ContactRigidPlane(
+        field, points=top, centerpoint=center, normal=[0, 0, -1], items=[solid]
+    )
+
+    mask = np.arange(len(points)) == center
+    boundaries = {
+        "bottom": fem.Boundary(field[0], mask=np.isclose(points[:, 2], 0.0)),
+        "press": fem.Boundary(field[0], mask=mask, skip=(1, 1, 0)),
+        "guide": fem.Boundary(field[0], mask=mask, skip=(0, 0, 1)),
+    }
+    step = fem.Step(
+        items=[solid, contact],
+        ramp={boundaries["press"]: -np.linspace(0, 0.1, 3)},
+        boundaries=boundaries,
+    )
+    fem.Job(steps=[step]).evaluate(x0=field, verbose=0)
+
+    # the field of the solid body is not replaced by the field of the contact
+    assert solid.field is field_body
+    assert np.all(contact.results.statevars["active"])
+
+    # the multipliers are the same as with a solid body which was assembled before
+    solid.results.stiffness = None
+    multipliers = contact.contact_multipliers()
+
+    solid.assemble.matrix()
+    assert np.isclose(multipliers.normal, contact.contact_multipliers().normal)
+    assert solid.field is field_body
+
+
+@pytest.mark.parametrize("multiplier_update", ["once", "increment"])
+def test_contact_multipliers_state(multiplier_update):
+    """The multipliers are stored in the state of the contact, i.e. the next increment
+    doesn't need the stiffness matrices of the items."""
+
+    def model():
+        mesh = fem.Cube(n=4)
+        mesh.add_points([0.5, 0.5, 1.0])
+        displacement = fem.Field(fem.RegionHexahedron(mesh), dim=3)
+        field = fem.FieldContainer([displacement])
+        solid = fem.SolidBody(fem.NeoHooke(mu=1.0, bulk=5.0), field)
+        contact = fem.ContactRigidPlane(
+            field,
+            points=np.arange(mesh.npoints - 1)[mesh.z[:-1] == 1],
+            centerpoint=-1,
+            normal=[0, 0, -1],
+            friction=0.3,
+            items=[solid],
+            multiplier_update=multiplier_update,
+        )
+        center = np.zeros(mesh.npoints, dtype=bool)
+        center[-1] = True
+        boundaries = {
+            "bottom": fem.Boundary(displacement, fz=0),
+            "z": fem.Boundary(displacement, mask=center, skip=(1, 1, 0)),
+            "x": fem.Boundary(displacement, mask=center, skip=(0, 1, 1)),
+            "y": fem.Boundary(displacement, mask=center, skip=(1, 0, 1)),
+        }
+        press = fem.Step(
+            [solid, contact],
+            ramp={boundaries["z"]: fem.math.linsteps([0, -0.1], num=2)},
+            boundaries=boundaries,
+        )
+        drag = fem.Step(
+            [solid, contact],
+            ramp={boundaries["x"]: fem.math.linsteps([0, 0.2], num=2)},
+            boundaries=boundaries,
+        )
+        return field, solid, contact, press, drag
+
+    # reference: the stiffness matrix of the solid body is kept
+    field_ref, solid_ref, contact_ref, press, drag = model()
+    fem.Job(steps=[press, drag]).evaluate(verbose=0)
+
+    # the stiffness matrix of the solid body is dropped after the first step
+    field, solid, contact, press, drag = model()
+    initial = contact.contact_multipliers()
+    fem.Job(steps=[press]).evaluate(verbose=0)
+
+    # the multipliers were evaluated on the first evaluation ("once") or after the
+    # last converged increment ("increment")
+    multipliers = contact.multipliers
+
+    if multiplier_update == "once":
+        assert multipliers == initial
+    else:
+        assert multipliers != initial
+        assert multipliers == contact.contact_multipliers()
+
+    solid.results.stiffness = None
+    fem.Job(steps=[drag]).evaluate(x0=field, verbose=0)
+
+    assert np.all(contact.results.statevars["active"])
+    assert np.allclose(field[0].values, field_ref[0].values, rtol=1e-12, atol=1e-14)
+    assert contact.multipliers == contact_ref.multipliers
+
+    # the multipliers are updated after a converged increment ("increment"), not
+    # before the next, or never ("once")
+    multipliers = contact.multipliers
+    field[0].values[:-1] *= 1.5
+    solid.assemble.matrix()
+    contact.assemble.vector()
+    assert contact.multipliers is multipliers
+
+    contact.results.update_statevars()
+
+    if multiplier_update == "once":
+        assert contact.multipliers is multipliers
+    else:
+        assert contact.multipliers is not multipliers
 
 
 def cylinder_model(dim, friction, inside=False, **kwargs):
@@ -751,6 +891,9 @@ if __name__ == "__main__":
     test_contact_elastic_slip()
     test_contact_statevars()
     test_contact_multipliers()
+    test_contact_multipliers_merged_field()
+    test_contact_multipliers_state(multiplier_update="once")
+    test_contact_multipliers_state(multiplier_update="increment")
     test_contact_cylinder_curvature()
     test_contact_cylinder_plane()
     test_contact_cylinder_errors()
